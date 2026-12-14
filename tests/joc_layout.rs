@@ -122,8 +122,11 @@ fn layout_5_1_on_a_5_1_stream_is_the_passthrough_decode() {
     assert_eq!(out.sample_format, Some(SampleFormat::F32));
     assert_eq!(out.sample_rate, Some(RATE));
     assert_eq!(layout.output_params_generation(), 0);
-    // The historical factories keep describing nothing up front.
-    assert!(plain.output_params().is_none());
+    // The historical factories describe the shape they decoded.
+    let decoded = plain.output_params().expect("decoded shape is described");
+    assert_eq!(decoded.channels, Some(6));
+    assert_eq!(decoded.sample_format, Some(SampleFormat::F32));
+    assert_eq!(decoded.sample_rate, Some(RATE));
 }
 
 /// Every layout: fixed channel count, coded channels on their own

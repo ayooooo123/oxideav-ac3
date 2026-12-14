@@ -336,8 +336,10 @@ struct Ac3Decoder {
     joc_layout: Option<JocLayout>,
     /// Stateful JOC matrices, OAMD properties, and QMF delay lines.
     joc_renderer: JocRenderer,
-    /// Sample rate of the last decoded frame (for `output_params`).
+    /// Sample rate and channel count of the last decoded frame (for
+    /// `output_params`).
     last_sample_rate: Option<u32>,
+    last_channels: Option<u16>,
     /// Bumped when the output description changes mid-stream.
     params_generation: u64,
 }
@@ -410,12 +412,19 @@ impl Decoder for Ac3Decoder {
     }
 
     fn output_params(&self) -> Option<CodecParameters> {
-        // Only a fixed-layout object presentation has a shape that is
-        // known independently of the stream.
-        let layout = self.fixed_layout()?;
+        // A fixed-layout object presentation has a shape known
+        // independently of the stream; otherwise the last frame's shape.
+        // A container's channel count can differ from what is decoded: a
+        // "7.1" E-AC-3 track whose independent frame is base AC-3 decodes
+        // as that frame's 5.1, and a consumer reading those bytes with the
+        // container's 8 channels hears noise.
         let mut params = CodecParameters::audio(self.codec_id.clone());
-        params.channels = Some(layout.channel_count());
-        params.channel_layout = Some(layout.channel_layout());
+        if let Some(layout) = self.fixed_layout() {
+            params.channels = Some(layout.channel_count());
+            params.channel_layout = Some(layout.channel_layout());
+        } else {
+            params.channels = Some(self.last_channels?);
+        }
         params.sample_format = Some(if self.f32_output {
             SampleFormat::F32
         } else {
@@ -474,6 +483,7 @@ impl Ac3Decoder {
             joc_layout,
             joc_renderer: JocRenderer::with_layout(joc_layout.unwrap_or_default()),
             last_sample_rate: None,
+            last_channels: None,
             params_generation: 0,
         };
         decoder.apply_eac3_settings();
@@ -511,13 +521,19 @@ impl Ac3Decoder {
             .filter(|&layout| layout != JocLayout::Stereo)
     }
 
-    /// Record the sample rate of the frame about to be returned.
-    fn note_sample_rate(&mut self, sample_rate: u32) {
-        if self.last_sample_rate != Some(sample_rate) {
-            if self.last_sample_rate.is_some() && self.fixed_layout().is_some() {
+    /// Record the sample rate and channel count of the frame about to be
+    /// returned; a change after the first frame bumps the generation.
+    fn note_output(&mut self, sample_rate: u32, channels: u16) {
+        let channels = self
+            .fixed_layout()
+            .map_or(channels, |layout| layout.channel_count());
+        let shape = (Some(sample_rate), Some(channels));
+        if (self.last_sample_rate, self.last_channels) != shape {
+            if self.last_sample_rate.is_some() {
                 self.params_generation = self.params_generation.wrapping_add(1);
             }
             self.last_sample_rate = Some(sample_rate);
+            self.last_channels = Some(channels);
         }
     }
 
@@ -802,8 +818,7 @@ impl Ac3Decoder {
         };
 
         self.time_base = TimeBase::new(1, decoded.sample_rate as i64);
-        self.note_sample_rate(decoded.sample_rate);
-        let _ = out_channels; // surfaced for future AudioFrame channel-count
+        self.note_output(decoded.sample_rate, out_channels);
         Ok(Frame::Audio(AudioFrame {
             samples: decoded.samples,
             pts: pkt.pts,
@@ -887,11 +902,10 @@ impl Ac3Decoder {
                 *s *= dn_gain;
             }
         }
-        self.note_sample_rate(sample_rate);
-
         // A fixed object-presentation layout: plain AC-3 carries no
         // objects, so its channels are routed to their own speakers.
         if self.fixed_layout().is_some() {
+            self.note_output(sample_rate, src_channels);
             let rendered = self.joc_renderer.render_channel_bed(
                 &floats,
                 src_channels as usize,
@@ -951,6 +965,7 @@ impl Ac3Decoder {
             }
             (out_ch as u16, out)
         };
+        self.note_output(sample_rate, out_channels);
 
         // 3) F32 output: reorder to WAV-mask order and emit the samples
         //    as they are.
